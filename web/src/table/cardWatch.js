@@ -7,6 +7,9 @@ import { TurnTracker, patchView } from './turnWatch.js';
 import { resampleTopDown } from './cardScanner.js';
 import { wrapDeg } from './tableCards.js';
 
+// s sem casar nada até o vigia dar a carta como ausente. O prazo da morte (TableCards.lostAfter, 3 s)
+// conta de quando ela sumiu, então este tem que ser menor que ele.
+const GONE_AFTER = 1.5;
 const SOURCE_SIDE = 160; // px: o pedaço da imagem em volta da carta é reduzido até este tamanho
 
 export class CardWatch {
@@ -28,7 +31,7 @@ export class CardWatch {
     for (const e of [...this.cards.entries.values()]) {
       let t = this.trackers.get(e.id);
       if (!t) {
-        t = { tracker: new TurnTracker(), refYaw: e.baseYaw };
+        t = { tracker: new TurnTracker({ goneAfter: GONE_AFTER }), refYaw: e.baseYaw };
         this.trackers.set(e.id, t);
       }
       const view = patchView(e.pos, t.refYaw);
@@ -56,7 +59,7 @@ export class CardWatch {
       if (!patch) continue;
       const r = t.tracker.update(patch, view.w, now);
       if (r.present === true) this.cards.seen(e.id, now);
-      else if (r.present === false) this.cards.absent(e.id, now);
+      else if (r.present === false) this.cards.absent(e.id, r.since ?? now); // o prazo conta de quando sumiu
       if (r.turn !== null) {
         this.recognized.apply(this.cards.turn(e.id, wrapDeg(t.refYaw + r.turn), now));
         // De ponta-cabeça a carta passa a ter esse giro como "em pé": nova referência.

@@ -100,7 +100,7 @@ export function sameFootprint(a, b, shrink = 1.15) {
 }
 
 export class TableCards {
-  constructor({ matchRadius = 0.06, moveRadius = 0.15, deadzone = 0.015, deadzoneDeg = 8, lostAfter = 6, occupied = 0.04, swapVotes = 3 } = {}) {
+  constructor({ matchRadius = 0.06, moveRadius = 0.15, deadzone = 0.015, deadzoneDeg = 8, lostAfter = 3, occupied = 0.04, swapVotes = 3 } = {}) {
     Object.assign(this, { matchRadius, moveRadius, deadzone, deadzoneDeg, lostAfter, occupied, swapVotes });
     this.votes = new Map(); // id da carta no lugar → { oracleId, n } (outro nome lido em cima dela)
     this.entries = new Map(); // id → { id, card, pos, yaw, baseYaw, tapped, lastSeen, missingSince }

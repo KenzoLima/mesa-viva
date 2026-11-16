@@ -19,6 +19,7 @@ import { scanReporter } from '../table/scanUi.js';
 import { CardWatch } from '../table/cardWatch.js';
 import { TableCards, planScans, pickJob, coverage, BlockMemory } from '../table/tableCards.js';
 import { TableCardScanner, blockSignature, signatureChange } from '../table/cardScanner.js';
+import { grayAsync } from '../table/grayGrab.js';
 import { XrCameraImage, cameraAccessAvailable, projectShot } from '../table/xrCameraImage.js';
 
 const MIN_TABLE_AREA = 0.15; // m², igual ao Unity
@@ -186,7 +187,7 @@ export async function startTableMode({ ui, catalog, resolver, onEnd }) {
   });
 
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); // 3x no celular pesa na GPU sem ganho visivel
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
@@ -445,7 +446,8 @@ export async function startTableMode({ ui, catalog, resolver, onEnd }) {
           continue;
         }
         // Lê primeiro o bloco que mudou; sem nada para ler, pede outra foto daqui a pouco.
-        const src = scanner.gray(shot.canvas, shot.w, shot.h);
+        const src = await grayAsync(shot.canvas, shot.w, shot.h, scanner.grabCanvas); // fora do thread principal
+        if (ended) break;
         const next = pickJob(order, memory, (j) => blockSignature(src, j, toImage), clockTime, signatureChange, jobIndex);
         if (!next) {
           await new Promise((r) => setTimeout(r, 150));

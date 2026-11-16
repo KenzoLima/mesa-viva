@@ -20,6 +20,7 @@ import { scanReporter } from '../table/scanUi.js';
 import { CardWatch } from '../table/cardWatch.js';
 import { TableCards, planScans, pickJob, coverage, BlockMemory } from '../table/tableCards.js';
 import { TableCardScanner, blockSignature, signatureChange } from '../table/cardScanner.js';
+import { grayAsync } from '../table/grayGrab.js';
 
 const GOLD = '#d4af37';
 const CORNER_GRAB = 28; // px na tela para agarrar um canto
@@ -30,6 +31,7 @@ const SHIFT_STRIKES = 2; // checagens seguidas para avisar (uma mão passando n�
 const SHIFT_REFRESH = 10; // segundos: renova a imagem de referência enquanto a câmera está parada
 const MIN_EDGES = 60; // com menos bordas que isso (mesa lisa e vazia) não dá para saber
 const REF_KEY = 'mesaviva.mesaRef';
+const SIG_SIDE = 1280; // px: lado maior do quadro reduzido usado só para ver quais blocos mudaram
 const WATCH_EVERY = 0.25; // s: o vigia de giro olha as cartas 4 vezes por segundo
 const REF_PHRASE = {
   a4: 'uma folha A4',
@@ -89,7 +91,7 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
   const VW = video.videoWidth;
   const VH = video.videoHeight;
 
-  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); // 3x no celular pesa na GPU sem ganho visivel
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -564,6 +566,15 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
     return min;
   }
 
+  // Quadro reduzido para comparar os blocos (o que mudou na mesa).
+  const sigK = Math.min(1, SIG_SIDE / Math.max(VW, VH));
+  const SIG_W = Math.max(2, Math.round(VW * sigK));
+  const SIG_H = Math.max(2, Math.round(VH * sigK));
+  const sigToVideo = (p) => {
+    const q = tableToVideo(p);
+    return q && { x: q.x * (SIG_W / VW), y: q.y * (SIG_H / VH) };
+  };
+
   async function scanLoop() {
     while (!stopped) {
       if (state !== 'confirmed' || !ui.recognize.checked || moved || !cal || !frame) {
@@ -593,8 +604,12 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
         }
         // Um quadro, a assinatura de todos os blocos, e lê primeiro o que mudou: a carta que você
         // acabou de pôr não espera a volta inteira. Sem nada para ler, olha de novo em 0,4 s.
-        const src = scanner.gray(video, VW, VH);
-        const next = pickJob(order, memory, (j) => blockSignature(src, j, tableToVideo), clock, signatureChange, jobIndex);
+        // A comparação usa um quadro reduzido (a assinatura tem 0,5 px/mm); o quadro inteiro (4K) só
+        // é copiado quando há bloco para ler. As duas cópias saem do thread principal (grayGrab.js):
+        // feitas nele, congelavam o desenho várias vezes por segundo e as animações travavam.
+        const sigSrc = await grayAsync(video, SIG_W, SIG_H);
+        if (stopped) break;
+        const next = pickJob(order, memory, (j) => blockSignature(sigSrc, j, sigToVideo), clock, signatureChange, jobIndex);
         if (!next) {
           skipped++;
           await new Promise((r) => setTimeout(r, 400));
@@ -604,6 +619,8 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
         jobIndex = next.index + 1;
         const known = [...cards.entries.values()].map((e) => ({ center: e.pos, yaw: e.yaw, oracleId: e.card.oracleId }));
         report.reading(next.index + 1, order.length, cards.entries.size);
+        const src = await grayAsync(video, VW, VH, scanner.grabCanvas);
+        if (stopped) break;
         const detections = await scanner.scan(src, job, tableToVideo, known);
         memory.remember(job, sig, clock, (scanner.last?.unresolved ?? 0) > 0, next.why);
         scans++;

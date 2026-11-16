@@ -288,3 +288,19 @@ test('nome mais completo no mesmo lugar troca na hora ("Dragon" → "Shivan Drag
   // O contrário (nome mais curto depois) não troca.
   assert.deepEqual(types(t.update([{ card: token, anchor: 'title', center: { x: -0.11, y: -0.13 }, yaw: 0 }], 2)), []);
 });
+
+test('carta tirada da mesa: a criatura morre 3 s depois que a carta sumiu', () => {
+  // Pela leitura (OCR): o prazo padrão é 3 s.
+  const t = new TableCards();
+  t.update([det(elf, 0, -0.2)], 0);
+  assert.deepEqual(types(t.update([], 1)), []);
+  assert.deepEqual(types(t.update([], 3.9)), []);
+  assert.deepEqual(types(t.update([], 4)), ['remove:elf']);
+  // Pelo vigia: ele só tem certeza depois de um tempo, mas o prazo conta de quando a carta sumiu.
+  const u = new TableCards();
+  u.update([det(elf, 0, -0.2)], 0);
+  const id = [...u.entries.keys()][0];
+  u.absent(id, 10); // sumiu em 10 s (o vigia avisou em 11,5 s)
+  assert.deepEqual(types(u.expire(12.9)), []);
+  assert.deepEqual(types(u.expire(13)), ['remove:elf']);
+});

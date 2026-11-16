@@ -18,7 +18,7 @@ import { cardPose, cardYaw, TapWatcher, AY, AZ } from '../recognition/cardTurn.j
 
 // Segundos sem ver a carta até a criatura morrer (a carta saiu da mesa). Menos que isso pega a
 // câmera tremida ou a mão passando na frente: o OCR leva 1-3 s para reencontrar a carta.
-const LOST_AFTER = 3.5;
+const LOST_AFTER = 3;
 const MAX_SIDE = 1600; // resolução do quadro enviado ao OCR
 const OUTLINE = '#ffd23f'; // amarelo do contorno da carta reconhecida
 const PULSE = 0.7; // segundos do "flash" do contorno quando a carta é reconhecida
@@ -178,7 +178,7 @@ export async function startBattlefield(view, { catalog, resolver, onStatus, sign
     leave(); // sem WebGL: não deixa a câmera ligada
     throw err;
   }
-  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); // 3x no celular pesa na GPU sem ganho visivel
   renderer.domElement.className = 'bf-canvas';
   view.insertBefore(renderer.domElement, labels);
   const scene = new THREE.Scene();

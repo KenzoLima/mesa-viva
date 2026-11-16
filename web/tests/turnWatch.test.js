@@ -110,3 +110,13 @@ test('recorte da vista de cima centrado na carta, no giro dela', () => {
   const r = patchView({ x: 0, y: 0 }, 90).toTable(v.w / 2, 0); // carta com o topo para a direita
   assert.ok(near(r.x, half, 1e-9) && near(r.y, 0, 1e-9));
 });
+
+test('vigia: diz desde quando a carta sumiu', () => {
+  const t = new TurnTracker({ goneAfter: 1.5 });
+  t.update(cardImage(), S, 0);
+  const empty = new Float32Array(S * S).fill(70).map((v, i) => v + ((i * 7) % 13));
+  assert.equal(t.update(empty, S, 2).present, null);
+  const r = t.update(empty, S, 3.6);
+  assert.equal(r.present, false);
+  assert.equal(r.since, 2);
+});
