@@ -6,7 +6,8 @@
 // Se a câmera se mexer, a imagem inteira muda e o app pede para recalibrar.
 
 import * as THREE from 'three';
-import { addLights } from '../creatures.js';
+import { addLights, preloadModel, warmShaders } from '../creatures.js';
+import { startModelWarmup, preloadAllowed } from '../modelWarmup.js';
 import { TableFrame, Seat } from '../table/tableFrame.js';
 import {
   REFERENCES, calibrateFromRect, refineCorners, coverIntrinsics, coverTransform, videoToView, viewToVideo,
@@ -21,6 +22,7 @@ import { CardWatch } from '../table/cardWatch.js';
 import { TableCards, planScans, pickJob, coverage, BlockMemory } from '../table/tableCards.js';
 import { TableCardScanner, blockSignature, signatureChange } from '../table/cardScanner.js';
 import { grayAsync } from '../table/grayGrab.js';
+import { PerfProbe, perfEnabled, describeCamera, observeLongTasks, observeVideoFrames, mountOverlay } from '../table/perfProbe.js';
 
 const GOLD = '#d4af37';
 const CORNER_GRAB = 28; // px na tela para agarrar um canto
@@ -33,6 +35,7 @@ const MIN_EDGES = 60; // com menos bordas que isso (mesa lisa e vazia) não dá 
 const REF_KEY = 'mesaviva.mesaRef';
 const SIG_SIDE = 1280; // px: lado maior do quadro reduzido usado só para ver quais blocos mudaram
 const WATCH_EVERY = 0.25; // s: o vigia de giro olha as cartas 4 vezes por segundo
+const SHADOW_EVERY = 0.05; // s: a sombra é refeita 20 vezes por segundo (60 desenhava cada criatura duas vezes por quadro)
 const REF_PHRASE = {
   a4: 'uma folha A4',
   letter: 'uma folha tamanho carta',
@@ -91,10 +94,23 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
   const VW = video.videoWidth;
   const VH = video.videoHeight;
 
+  // Medidor de desempenho (só no `npm run dev` com ?perf na URL; desligado, cada chamada só repassa).
+  const perf = new PerfProbe({ enabled: perfEnabled() });
+  const stopPerf = [];
+  let stopWarmup = () => {};
+  if (perf.enabled) {
+    perf.camera = describeCamera(stream, video);
+    stopPerf.push(observeLongTasks(perf), observeVideoFrames(perf, video), mountOverlay(perf));
+  }
+
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); // 3x no celular pesa na GPU sem ganho visivel
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // Sombra só quando pedida (a cada SHADOW_EVERY, no laço abaixo): refazê-la a cada quadro dobra o
+  // desenho de cada criatura (uma passada para a sombra, outra para a cena).
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
   renderer.domElement.className = 'bf-canvas';
   marks.before(renderer.domElement);
 
@@ -519,8 +535,8 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
   let scans = 0;
 
   const report = scanReporter(ui);
-  const watch = new CardWatch(cards, recognized);
-  let watchTimer = 0;
+  // Cada carta é olhada a cada WATCH_EVERY s, mas uma por quadro: todas juntas travavam a animação.
+  const watch = new CardWatch(cards, recognized, { interval: WATCH_EVERY, perTick: 1 });
 
   function forgetCards() {
     memory?.clear();
@@ -607,9 +623,9 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
         // A comparação usa um quadro reduzido (a assinatura tem 0,5 px/mm); o quadro inteiro (4K) só
         // é copiado quando há bloco para ler. As duas cópias saem do thread principal (grayGrab.js):
         // feitas nele, congelavam o desenho várias vezes por segundo e as animações travavam.
-        const sigSrc = await grayAsync(video, SIG_W, SIG_H);
+        const sigSrc = await perf.timeAsync('cinza pequeno (espera)', () => grayAsync(video, SIG_W, SIG_H));
         if (stopped) break;
-        const next = pickJob(order, memory, (j) => blockSignature(sigSrc, j, sigToVideo), clock, signatureChange, jobIndex);
+        const next = perf.time('assinatura dos blocos (thread principal)', () => pickJob(order, memory, (j) => blockSignature(sigSrc, j, sigToVideo), clock, signatureChange, jobIndex));
         if (!next) {
           skipped++;
           await new Promise((r) => setTimeout(r, 400));
@@ -619,9 +635,9 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
         jobIndex = next.index + 1;
         const known = [...cards.entries.values()].map((e) => ({ center: e.pos, yaw: e.yaw, oracleId: e.card.oracleId }));
         report.reading(next.index + 1, order.length, cards.entries.size);
-        const src = await grayAsync(video, VW, VH, scanner.grabCanvas);
+        const src = await perf.timeAsync('cinza 4K (espera)', () => grayAsync(video, VW, VH, scanner.grabCanvas));
         if (stopped) break;
-        const detections = await scanner.scan(src, job, tableToVideo, known);
+        const detections = await perf.timeAsync('leitura do bloco (espera)', () => scanner.scan(src, job, tableToVideo, known));
         memory.remember(job, sig, clock, (scanner.last?.unresolved ?? 0) > 0, next.why);
         scans++;
         lastScan = scanner.last;
@@ -641,9 +657,17 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
 
   // ---------------- quadro a quadro
   const timer = new THREE.Clock();
+  let shadowAge = 0;
   renderer.setAnimationLoop(() => {
-    const dt = Math.min(timer.getDelta(), 0.1);
+    const raw = timer.getDelta();
+    perf.frame(raw * 1000); // sem o limite de 0,1 s: o travamento é justamente o que se quer ver
+    const dt = Math.min(raw, 0.1);
     clock += dt;
+    shadowAge += dt;
+    if (shadowAge >= SHADOW_EVERY) {
+      shadowAge = 0;
+      renderer.shadowMap.needsUpdate = true;
+    }
     if (fade && area && animateAreaFade(area, fade, dt)) fade = null;
     if (notice && clock >= notice.until) {
       notice = null;
@@ -653,16 +677,14 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
       shiftTimer += dt;
       if (shiftTimer >= SHIFT_EVERY) {
         shiftTimer = 0;
-        checkCamera();
+        perf.time('câmera mexida (thread principal)', checkCamera);
       }
     }
     // Vigia das cartas já reconhecidas: virar para atacar na hora, sem esperar o OCR.
     if (state === 'confirmed' && ui.recognize.checked && !moved && cards.entries.size) {
-      watchTimer += dt;
-      if (watchTimer >= WATCH_EVERY) {
-        watchTimer = 0;
-        watch.tick(video, VW, VH, tableToVideo, clock);
-      }
+      const t0 = perf.now();
+      // Só mede os quadros em que alguma carta foi de fato checada (os outros custam ~0).
+      if (watch.tick(video, VW, VH, tableToVideo, clock)) perf.record('vigia: 1 carta (thread principal)', perf.now() - t0);
     }
     recognized.update(dt);
     drawMarks();
@@ -675,6 +697,7 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
   // Só no `npm run dev`: deixa os testes no navegador lerem o estado (o build de produção remove).
   if (import.meta.env?.DEV) {
     view.__mesaDebug = () => ({ state, clicks, cal, frame, moved, k, noise, creatureRot: [...recognized.byId.values()].map((c) => +(c.rotation.y * 180 / Math.PI).toFixed(0)), watchBest: [...watch.trackers.values()].map((t) => t.tracker.lastBest), edges: reference?.idx.length ?? 0, cards: [...cards.entries.values()], scans, lastLines: scanner?.lastLines, lastScan, skipped, videoSize: [VW, VH], smallestCardPx: frame && cal ? smallestCardPx() : null });
+    view.__mesaPerf = () => perf.snapshot();
     view.__mesaShift = () => reference && imageShift(reference.img, smallGray(), SHIFT_SIZE[0], SHIFT_SIZE[1], 3, reference.idx);
   }
 
@@ -685,6 +708,8 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
     listeners.abort();
     ui.recognizeRow.hidden = true;
     renderer.setAnimationLoop(null);
+    for (const off of stopPerf) off();
+    stopWarmup();
     for (const t of stream.getTracks()) t.stop();
     if (area) disposeTree(area); // as criaturas não: a geometria dos modelos é compartilhada pelo cache
     renderer.dispose();
@@ -696,5 +721,52 @@ export async function startCameraTableMode({ view, ui, catalog, resolver, onEnd 
     onEnd?.();
   }
   scanLoop();
+
+  /**
+   * Linhas a mais do painel ?perf: por que uma carta não é lida. Mostra a resolução na carta mais
+   * longe (o nome só é lido de forma estável a partir de ~9 px/mm) e o que a última leitura de um
+   * bloco achou: textos do OCR, o que foi relido de perto («texto lido») e por que cada nome foi
+   * aceito (✓) ou descartado (✗).
+   */
+  function scanDiagnostics() {
+    const cut = (t) => (t.length > 110 ? `${t.slice(0, 107)}…` : t);
+    const out = [];
+    const px = frame && cal ? smallestCardPx() : NaN;
+    if (Number.isFinite(px)) out.push(`resolução: carta mais longe com ${Math.round(px)} px de altura = ${(px / 88).toFixed(1)} px/mm (nome estável a partir de ~9)`);
+    out.push(`mesa: ${cards.entries.size} carta(s) · leituras ${scans} · blocos parados ${skipped}${moved ? ' · CÂMERA MEXIDA' : ''}`);
+    const names = [...cards.entries.values()].map((e) => e.card.name);
+    if (names.length) out.push(cut(`reconhecidas: ${names.join(', ')}`));
+    const s = lastScan;
+    if (!s) {
+      out.push('ainda sem leitura (OCR preparando, ou a mesa não foi confirmada)');
+      return out;
+    }
+    out.push(`última leitura: bloco ${s.up}° · ativo ${s.active ?? '?'} · ${s.lines?.length ?? 0} linhas de OCR · sem nome: ${s.unresolved ?? 0}`);
+    for (const l of (s.lines ?? []).slice(0, 3)) out.push(cut(`  OCR «${l}»`));
+    for (const r of (s.reread ?? []).slice(0, 6)) out.push(cut(`  ${r}`));
+    for (const k of (s.kept ?? []).slice(0, 6)) out.push(cut(`  ${k.includes(': ok (') ? '✓' : '✗'} ${k}`));
+    return out;
+  }
+  if (perf.enabled) perf.extra = scanDiagnostics;
+
+  // Modelos e shaders prontos antes de as cartas aparecerem: processar um modelo no quadro em que a
+  // carta é reconhecida engasgava a animação. Só roda enquanto nada se mexe (calibrando ou mesa vazia).
+  let warmed = 0;
+  if (preloadAllowed()) {
+    stopWarmup = startModelWarmup({
+      ids: resolver.creatureModelIds?.() ?? [],
+      load: preloadModel,
+      canRun: () => !stopped && (state !== 'confirmed' || recognized.size === 0),
+      onModel: (id) => {
+        if (warmed >= 2) return; // as variantes de shader são poucas: dois modelos bastam
+        warmed++;
+        (async () => {
+          // A luz de sombra mora na mesa (tableRoot): só vale compilar depois que ela aparece.
+          while (!stopped && !tableRoot.visible) await new Promise((r) => setTimeout(r, 500));
+          if (!stopped) await warmShaders(renderer, scene, id, tableRoot);
+        })();
+      },
+    });
+  }
   return stop;
 }

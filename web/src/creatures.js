@@ -29,6 +29,69 @@ function loadGlb(modelId) {
   return glbCache.get(modelId);
 }
 
+/**
+ * Baixa e processa o modelo antes de uma carta precisar dele (o cache de loadGlb guarda o resultado).
+ * Resolve com o glTF, ou null se não houver arquivo.
+ */
+export const preloadModel = (modelId) => loadGlb(modelId);
+
+/**
+ * Prepara a GPU para a criatura de `modelId` antes de ela aparecer. Sem isso o primeiro quadro com ela
+ * trava: compilar os shaders (inclusive os da sombra), enviar a geometria e criar a textura dos ossos
+ * só acontecem no primeiro desenho, e no celular isso leva centenas de ms. O `compile` do three só
+ * cobre os shaders principais (medido: o primeiro quadro seguia com ~200 ms), então depois dele faz
+ * um desenho de verdade, fora da tela (alvo de 8×8 px), que passa pelo mesmo caminho, sombra incluída.
+ *
+ * `anchor`: onde a cópia fica (use a mesa: a luz de sombra só enxerga o que está em cima dela). A
+ * cópia só fica visível dentro do desenho de teste, que é síncrono: nenhum quadro real a mostra.
+ * Chame com as luzes e a sombra já visíveis na cena, senão aquece a variante errada.
+ */
+export async function warmShaders(renderer, scene, modelId, anchor = scene) {
+  const gltf = await loadGlb(modelId);
+  if (!gltf) return false;
+  const probe = cloneSkinned(gltf.scene);
+  probe.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+  probe.visible = false;
+  anchor.add(probe);
+  const target = new THREE.WebGLRenderTarget(8, 8);
+  try {
+    // Uma câmera só para esta cópia, olhando para ela de longe: a da cena pode nem estar calibrada.
+    anchor.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(probe);
+    const center = box.getCenter(new THREE.Vector3());
+    const size = Math.max(box.getSize(new THREE.Vector3()).length(), 1e-3);
+    const cam = new THREE.PerspectiveCamera(50, 1, size * 0.05, size * 20);
+    cam.position.copy(center).add(new THREE.Vector3(0, size * 0.3, size * 1.5));
+    cam.lookAt(center);
+    cam.updateMatrixWorld(true);
+    await renderer.compileAsync(scene, cam); // com a cópia ainda invisível: o compilador a vê mesmo assim
+    probe.visible = true;
+    const previous = renderer.getRenderTarget();
+    renderer.shadowMap.needsUpdate = true; // com a sombra manual, sem isto o desenho de teste pularia a passada da sombra
+    renderer.setRenderTarget(target);
+    renderer.render(scene, cam);
+    renderer.setRenderTarget(previous);
+    return true;
+  } catch {
+    return false; // sem compilação assíncrona ou sem GPU: o primeiro quadro paga, como antes
+  } finally {
+    anchor.remove(probe); // geometria e materiais são do cache: não se descarta
+    target.dispose();
+  }
+}
+
+/**
+ * Peças que o boneco provisório gira ou bate (userData.spin / userData.wing). Os modelos GLB não têm:
+ * guardar a lista evita percorrer a árvore inteira (centenas de ossos) a cada quadro de cada criatura.
+ */
+export function animatedParts(root) {
+  const parts = [];
+  root.traverse((o) => {
+    if (o.userData.spin || o.userData.wing) parts.push(o);
+  });
+  return parts;
+}
+
 const mat = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.1, ...extra });
 
 function mesh(geo, material, x = 0, y = 0, z = 0) {
@@ -156,6 +219,7 @@ export function makeCreature(choice, { height = 0.6, waitForModel = false } = {}
   let body = proceduralBody(choice);
   fitHeight(body, finalHeight);
   pivot.add(body);
+  let parts = animatedParts(body);
   let mixer = null;
   let idle = null; // ação parada
   let strike = null; // ação do ataque mais forte
@@ -170,6 +234,7 @@ export function makeCreature(choice, { height = 0.6, waitForModel = false } = {}
     pivot.remove(body);
     body = model;
     pivot.add(model);
+    parts = animatedParts(model);
     if (gltf.animations.length) {
       mixer = new THREE.AnimationMixer(model);
       idle = mixer.clipAction(idleClip(gltf.animations));
@@ -273,10 +338,10 @@ export function makeCreature(choice, { height = 0.6, waitForModel = false } = {}
     }
     pivot.scale.setScalar(Math.max(0.001, pop));
     if (!mixer && choice.kind === 'creature' && dyingT === null) pivot.position.y = Math.sin(t * 2) * finalHeight * 0.03;
-    body.traverse((o) => {
+    for (const o of parts) {
       if (o.userData.spin) o.rotation.y += o.userData.spin * dt;
       if (o.userData.wing) o.rotation.z = o.userData.wing * (-1.1 + Math.sin(t * 8) * 0.35);
-    });
+    }
     mixer?.update(dt);
   };
   return root;

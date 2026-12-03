@@ -27,6 +27,26 @@ export class ModelResolver {
     }
   }
 
+  /**
+   * Todos os modelos de criatura que este mapa pode escolher, sem repetir: os genéricos primeiro
+   * (são os que mais aparecem), depois habilidades, famílias, subtipos e as cartas com modelo próprio.
+   * Serve para pré-carregar os modelos antes de as cartas aparecerem.
+   */
+  creatureModelIds() {
+    const m = this.map;
+    const ids = new Set();
+    const add = (id) => { if (typeof id === 'string' && id) ids.add(id); };
+    Object.values(m.byColorFallback ?? {}).forEach(add);
+    Object.values(m.byCreatureCardType ?? {}).forEach(add);
+    Object.values(m.byKeyword ?? {}).forEach(add);
+    for (const spec of Object.values(m.families ?? {})) add(spec.model);
+    Object.values(m.bySubtype ?? {}).forEach(add);
+    for (const byClass of Object.values(m.byRaceClass ?? {})) Object.values(byClass).forEach(add);
+    Object.values(m.byOracleId ?? {}).forEach(add);
+    for (const id of Object.values(this.userOverrides)) add(id);
+    return [...ids];
+  }
+
   label(modelId) {
     return this.map.labels?.[modelId] ?? modelId;
   }
